@@ -44,9 +44,15 @@ jobs:
       - name: Build
         if: ${{ !cancelled() }}
         run: |
-          cargo build --verbose --tests --all-features
+          cargo test --locked --all-features
+          cargo check --locked --no-default-features
+          cargo check --locked --no-default-features --features udpgw
           cargo clean
           cargo build --verbose
+
+      - name: Linux TUN network regressions
+        if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
+        run: sudo unshare --net python3 tests/netns_regression.py --inside --binary "$PWD/target/debug/tun2proxy-bin"
 
   build_n_test_android:
     strategy:

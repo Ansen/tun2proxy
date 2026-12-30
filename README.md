@@ -24,6 +24,12 @@ A tunnel interface for HTTP and SOCKS proxies on Linux, Android, macOS, iOS and 
 - Native support for proxying DNS over TCP
 - UdpGW (UDP gateway) support for UDP over TCP, see the [wiki](https://github.com/tun2proxy/tun2proxy/wiki/UDP-gateway-feature) for more information
 - Session info embedding for per-app routing on Android (see below)
+- Multi-proxy routing by source IP, transactional hot reload, and an optional Admin API
+
+For the fork's multi-proxy modes, configuration, limitations and release checks, see
+[the multi-proxy guide](docs/multi-proxy-architecture.md). Each independent SOCKS5 UDP flow
+uses its own upstream endpoint; TCP prehandshake pools remain lazy. Production capacity
+and latency require measurement on the deployment hardware.
 
 ## Session Info for Per-App Routing (Android)
 
@@ -231,7 +237,9 @@ Tun2proxy can serve as a proxy for other Docker containers. To make use of that 
 docker buildx build -t tun2proxy .
 ```
 
-This will build an image containing a statically linked `tun2proxy` binary (based on `musl`) without OS.
+The default image contains a statically linked `tun2proxy` binary (based on `musl`) and
+an Alpine runtime with iproute2 for multi-proxy route setup. The historical Docker target
+name `tun2proxy-scratch` is retained for publishing compatibility; it now inherits Alpine.
 
 Alternatively, you can build images based on Ubuntu or Alpine as follows:
 

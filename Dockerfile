@@ -8,22 +8,22 @@
 ####################################################################################################
 ## glibc builder
 ####################################################################################################
-FROM rust:latest AS glibc-builder
+FROM rust:1.100.1-bookworm AS glibc-builder
 
     WORKDIR /worker
     COPY ./ .
-    RUN cargo build --release
+    RUN cargo build --locked --release
 
 ####################################################################################################
 ## musl builder
 ####################################################################################################
-FROM rust:latest AS musl-builder
+FROM rust:1.100.1-bookworm AS musl-builder
 
     WORKDIR /worker
     COPY ./ .
     RUN ARCH=$(rustc -vV | sed -nE 's/host:\s*([^-]+).*/\1/p') \
         && rustup target add "$ARCH-unknown-linux-musl" \
-        && cargo build --release --target "$ARCH-unknown-linux-musl"
+        && cargo build --locked --release --target "$ARCH-unknown-linux-musl"
 
     RUN mkdir -p etc tmp \
         && touch etc/resolv.conf \
@@ -33,7 +33,9 @@ FROM rust:latest AS musl-builder
 ####################################################################################################
 ## Alpine image
 ####################################################################################################
-FROM alpine:latest AS tun2proxy-alpine
+FROM alpine:3.21 AS tun2proxy-alpine
+
+    RUN apk add --no-cache iproute2 ca-certificates
 
     COPY --from=musl-builder /worker/target/*/release/tun2proxy-bin /usr/bin/tun2proxy-bin
 
@@ -42,19 +44,16 @@ FROM alpine:latest AS tun2proxy-alpine
 ####################################################################################################
 ## Ubuntu image
 ####################################################################################################
-FROM ubuntu:latest AS tun2proxy-ubuntu
+FROM ubuntu:24.04 AS tun2proxy-ubuntu
+
+    RUN apt-get update && apt-get install -y --no-install-recommends iproute2 ca-certificates && rm -rf /var/lib/apt/lists/*
 
     COPY --from=glibc-builder /worker/target/release/tun2proxy-bin /usr/bin/tun2proxy-bin
 
     ENTRYPOINT ["/usr/bin/tun2proxy-bin", "--setup"]
 
 ####################################################################################################
-## OS-less image (default)
+## Default image. Keep the historical target name for publishing scripts.
+## Multi-proxy --setup needs iproute2, so this target now inherits Alpine.
 ####################################################################################################
-FROM scratch AS tun2proxy-scratch
-
-    COPY --from=musl-builder ./tmp /tmp
-    COPY --from=musl-builder ./etc /etc
-    COPY --from=musl-builder /worker/target/*/release/tun2proxy-bin /usr/bin/tun2proxy-bin
-
-    ENTRYPOINT ["/usr/bin/tun2proxy-bin", "--setup"]
+FROM tun2proxy-alpine AS tun2proxy-scratch

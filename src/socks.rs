@@ -37,6 +37,22 @@ struct SocksProxyImpl {
     udp_associate: Option<SocketAddr>,
 }
 
+pub(crate) fn credentials_for_session(credentials: &UserKey, info: SessionInfo) -> Result<UserKey> {
+    let mut key = credentials.clone();
+    if let Some(base) = key.username.strip_suffix("+info") {
+        if base.contains('|') {
+            return Err("+info username must not contain '|'".into());
+        }
+        let protocol = match info.protocol {
+            crate::session_info::IpProtocol::Tcp => "tcp",
+            crate::session_info::IpProtocol::Udp => "udp",
+            _ => return Err("+info requires TCP or UDP session information".into()),
+        };
+        key.username = format!("{base}|{protocol}|{}|{}", info.src.ip(), info.src.port());
+    }
+    Ok(key)
+}
+
 impl SocksProxyImpl {
     fn new(
         server_addr: SocketAddr,
@@ -174,18 +190,8 @@ impl SocksProxyImpl {
         let tmp = UserKey::default();
         let credentials = self.credentials.as_ref().unwrap_or(&tmp);
 
-        const SESSION_INFO_MARKER: &str = "+info";
-        let username = if credentials.username.ends_with(SESSION_INFO_MARKER) {
-            let base_username = &credentials.username[..credentials.username.len() - SESSION_INFO_MARKER.len()];
-            let proto = match self.command {
-                Command::Connect => "tcp",
-                Command::UdpAssociate => "udp",
-                _ => "unknown",
-            };
-            format!("{}|{}|{}|{}", base_username, proto, self.info.src.ip(), self.info.src.port())
-        } else {
-            credentials.username.clone()
-        };
+        let credentials = credentials_for_session(credentials, self.info)?;
+        let username = credentials.username.clone();
 
         let request = password_method::Request::new(&username, &credentials.password);
         request.write_to_stream(&mut self.server_outbuf)?;

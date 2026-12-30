@@ -7,15 +7,22 @@ on:
   workflow_dispatch:
 
 jobs:
+  checks:
+    uses: ./.github/workflows/release-checks.yml
+    with:
+      package: true
+
   publish:
     name: Publish to crates.io
+    needs: checks
     runs-on: ubuntu-latest
     permissions:
+      contents: read
       id-token: write
     steps:
     - uses: actions/checkout@v4
     - uses: rust-lang/crates-io-auth-action@v1
       id: auth
-    - run: cargo publish
+    - run: cargo publish --locked
       env:
         CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}

@@ -10,6 +10,7 @@ use std::{
 use tproxy_config::IpCidr;
 
 const MAPPING_TIMEOUT: u64 = 60; // Mapping timeout in seconds
+const MAX_DNS_MAPPINGS: usize = 65536;
 
 struct NameCacheEntry {
     name: String,
@@ -36,7 +37,7 @@ impl VirtualDns {
             name_to_ip: HashMap::default(),
             network_addr: ip_pool.first_address(),
             broadcast_addr: ip_pool.last_address(),
-            lru_cache: LruCache::new_unbounded(),
+            lru_cache: LruCache::new(MAX_DNS_MAPPINGS),
         }
     }
 
@@ -94,7 +95,7 @@ impl VirtualDns {
     }
 
     pub fn resolve_ip(&mut self, addr: &IpAddr) -> Option<&String> {
-        self.lru_cache.get(addr).map(|entry| &entry.name)
+        self.lru_cache.peek(addr).map(|entry| &entry.name)
     }
 
     fn find_or_allocate_ip(&mut self, name: String) -> Result<IpAddr> {
@@ -133,6 +134,10 @@ impl VirtualDns {
             return Ok(ip);
         }
 
+        if self.lru_cache.len() >= self.lru_cache.capacity() {
+            return Err("Virtual DNS mapping capacity exhausted".into());
+        }
+
         // Otherwise, store name and IP pair inside the LRU cache.
         let started_at = self.next_addr;
 
@@ -144,11 +149,11 @@ impl VirtualDns {
                 self.name_to_ip.insert(name0, self.next_addr);
                 return Ok(self.next_addr);
             }
-            self.next_addr = Self::increment_ip(self.next_addr)?;
-            if self.next_addr == self.broadcast_addr {
-                // Wrap around.
-                self.next_addr = self.network_addr;
-            }
+            self.next_addr = if self.next_addr == self.broadcast_addr {
+                self.network_addr
+            } else {
+                Self::increment_ip(self.next_addr)?
+            };
             if self.next_addr == started_at {
                 return Err("Virtual IP space for DNS exhausted".into());
             }
@@ -215,5 +220,73 @@ mod tests {
         dns.touch_ip(&ip);
         let touched_ip = dns.find_or_allocate_ip(name).unwrap();
         assert_eq!(touched_ip, ip);
+    }
+
+    #[test]
+    fn single_address_pools_never_allocate_outside_the_pool() {
+        for pool in [
+            "198.18.0.1/32",
+            "255.255.255.255/32",
+            "2001:db8::1/128",
+            "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128",
+        ] {
+            let pool: IpCidr = pool.parse().unwrap();
+            let mut dns = VirtualDns::new(pool);
+            let ip = dns.find_or_allocate_ip("one.example".into()).unwrap();
+            assert!(pool.contains(&ip));
+            assert!(dns.find_or_allocate_ip("two.example".into()).is_err());
+            assert_eq!(dns.resolve_ip(&ip).map(String::as_str), Some("one.example"));
+            dns.lru_cache.get_mut(&ip).unwrap().expiry = Instant::now() - Duration::from_secs(1);
+            assert_eq!(dns.find_or_allocate_ip("two.example".into()).unwrap(), ip);
+            assert!(!dns.name_to_ip.contains_key("one.example"));
+        }
+    }
+
+    #[test]
+    fn small_pools_use_both_boundaries_and_report_exhaustion() {
+        for pool in ["198.18.0.0/30", "2001:db8::/126"] {
+            let pool: IpCidr = pool.parse().unwrap();
+            let mut dns = VirtualDns::new(pool);
+            let mut allocated = std::collections::HashSet::new();
+            for index in 0..4 {
+                let ip = dns.find_or_allocate_ip(format!("host{index}.example")).unwrap();
+                assert!(pool.contains(&ip));
+                assert!(allocated.insert(ip));
+            }
+            assert!(allocated.contains(&pool.first_address()));
+            assert!(allocated.contains(&pool.last_address()));
+            assert!(dns.find_or_allocate_ip("overflow.example".into()).is_err());
+        }
+    }
+
+    #[test]
+    fn cache_capacity_never_evicts_active_mappings() {
+        let mut dns = dns("198.18.0.0/15");
+        dns.lru_cache = LruCache::new(2);
+        let first = dns.find_or_allocate_ip("one.example".into()).unwrap();
+        let second = dns.find_or_allocate_ip("two.example".into()).unwrap();
+        assert!(dns.find_or_allocate_ip("three.example".into()).is_err());
+        assert_eq!(dns.find_or_allocate_ip("one.example".into()).unwrap(), first);
+        assert_eq!(dns.resolve_ip(&second).map(String::as_str), Some("two.example"));
+        assert_eq!(dns.lru_cache.len(), 2);
+        assert_eq!(dns.name_to_ip.len(), 2);
+        dns.lru_cache.peek_mut(&second).unwrap().expiry = Instant::now() - Duration::from_secs(1);
+        let third = dns.find_or_allocate_ip("three.example".into()).unwrap();
+        assert_eq!(third, second);
+        assert!(!dns.name_to_ip.contains_key("two.example"));
+        assert_eq!(dns.name_to_ip.len(), 2);
+    }
+
+    #[test]
+    fn resolving_an_ip_does_not_reorder_expiration() {
+        let mut dns = dns("198.18.0.0/15");
+        dns.lru_cache = LruCache::new(2);
+        let first = dns.find_or_allocate_ip("one.example".into()).unwrap();
+        dns.find_or_allocate_ip("two.example".into()).unwrap();
+        dns.lru_cache.peek_mut(&first).unwrap().expiry = Instant::now() - Duration::from_secs(1);
+        assert_eq!(dns.resolve_ip(&first).map(String::as_str), Some("one.example"));
+        assert!(dns.find_or_allocate_ip("three.example".into()).is_ok());
+        assert!(!dns.name_to_ip.contains_key("one.example"));
+        assert_eq!(dns.name_to_ip.len(), 2);
     }
 }

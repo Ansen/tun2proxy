@@ -7,8 +7,12 @@ on:
 name: Publish Releases
 
 jobs:
+  checks:
+    uses: ./.github/workflows/release-checks.yml
+
   build_publish:
     name: Publishing Tasks
+    needs: checks
 
     permissions:
       contents: write

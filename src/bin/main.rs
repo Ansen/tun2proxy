@@ -6,11 +6,12 @@ fn main() -> Result<(), BoxError> {
 
     #[cfg(all(unix, feature = "daemonize"))]
     if args.daemonize {
-        let stdout = std::fs::File::create("/tmp/tun2proxy.out")?;
-        let stderr = std::fs::File::create("/tmp/tun2proxy.err")?;
+        let log_directory = std::path::Path::new("/tmp").join(format!("tun2proxy-{}", std::process::id()));
+        let (stdout, stderr) = create_daemon_logs(&log_directory)?;
+        eprintln!("Daemon logs: {}", log_directory.display());
         let daemonize = daemonize::Daemonize::new()
             .working_directory("/tmp")
-            .umask(0o777)
+            .umask(0o077)
             .stdout(stdout)
             .stderr(stderr)
             .privileged_action(|| "Executed before drop privileges");
@@ -49,6 +50,73 @@ fn main() -> Result<(), BoxError> {
     let _ = timer_handle.join();
     log::info!("Main function exiting normally.");
     res
+}
+
+#[cfg(all(unix, feature = "daemonize"))]
+fn create_daemon_logs(directory: &std::path::Path) -> std::io::Result<(std::fs::File, std::fs::File)> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().mode(0o700).create(directory)?;
+    let stdout = create_daemon_log(&directory.join("stdout.log"))?;
+    let stderr = create_daemon_log(&directory.join("stderr.log"))?;
+    Ok((stdout, stderr))
+}
+
+#[cfg(all(unix, feature = "daemonize"))]
+fn create_daemon_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)
+}
+
+#[cfg(all(test, unix, feature = "daemonize"))]
+mod daemon_log_tests {
+    use super::*;
+    use std::{
+        os::unix::fs::{PermissionsExt, symlink},
+        path::PathBuf,
+    };
+
+    fn temporary_directory() -> PathBuf {
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("tun2proxy-daemon-test-{}-{timestamp}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        directory
+    }
+
+    #[test]
+    fn log_files_are_private_and_existing_files_are_not_overwritten() {
+        let directory = temporary_directory();
+        let logs = directory.join("logs");
+        let (mut stdout, stderr) = create_daemon_logs(&logs).unwrap();
+        use std::io::Write;
+        stdout.write_all(b"original log").unwrap();
+        assert_eq!(std::fs::metadata(&logs).unwrap().permissions().mode() & 0o777, 0o700);
+        for name in ["stdout.log", "stderr.log"] {
+            assert_eq!(std::fs::metadata(logs.join(name)).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        assert!(create_daemon_logs(&logs).is_err());
+        assert!(create_daemon_log(&logs.join("stdout.log")).is_err());
+        assert_eq!(std::fs::read(logs.join("stdout.log")).unwrap(), b"original log");
+        drop((stdout, stderr));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn symbolic_links_cannot_redirect_daemon_logs() {
+        let directory = temporary_directory();
+        let victim = directory.join("victim");
+        std::fs::write(&victim, b"do not truncate").unwrap();
+        let link = directory.join("stdout.log");
+        symlink(&victim, &link).unwrap();
+        assert!(create_daemon_log(&link).is_err());
+        let directory_link = directory.join("logs");
+        symlink(&directory, &directory_link).unwrap();
+        assert!(create_daemon_logs(&directory_link).is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"do not truncate");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 }
 
 fn setup_logging(args: &Args) {
@@ -94,25 +162,49 @@ async fn main_async(args: Args) -> Result<(), BoxError> {
         }
     });
 
-    let ctrlc_fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let ctrlc_fired_clone = ctrlc_fired.clone();
-    let ctrlc_handel = ctrlc2::AsyncCtrlC::new(move || {
-        log::info!("Ctrl-C received, exiting...");
-        ctrlc_fired_clone.store(true, std::sync::atomic::Ordering::SeqCst);
-        shutdown_token.cancel();
-        true
-    })?;
-
-    let _tasks = main_loop_handle.await??;
-
-    if ctrlc_fired.load(std::sync::atomic::Ordering::SeqCst) {
-        log::info!("Ctrl-C fired, waiting the handler to finish...");
-        match tokio::time::timeout(std::time::Duration::from_secs(1), ctrlc_handel).await {
-            Ok(Ok(())) => log::info!("Ctrl-C handler finished"),
-            Ok(Err(e)) => log::warn!("Ctrl-C handler error: {e}"),
-            Err(_) => log::warn!("Ctrl-C handler timeout, continuing..."),
-        }
-    }
+    // ctrlc2's termination feature also treats SIGHUP as exit on Unix,
+    // which conflicts with route-file reload. Use only SIGINT/SIGTERM here.
+    #[cfg(unix)]
+    let signal_task = {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        let mut terminate = signal(SignalKind::terminate())?;
+        // Without a route file, retain graceful hangup termination.
+        let mut hangup = if args.routes_file.is_none() {
+            Some(signal(SignalKind::hangup())?)
+        } else {
+            None
+        };
+        let cancel = shutdown_token.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = interrupt.recv() => {},
+                _ = terminate.recv() => {},
+                _ = async {
+                    if let Some(ref mut stream) = hangup { stream.recv().await; }
+                    else { std::future::pending::<()>().await; }
+                } => {},
+            }
+            log::info!("Termination signal received, shutting down");
+            cancel.cancel();
+        })
+    };
+    #[cfg(not(unix))]
+    let signal_task = {
+        let cancel = shutdown_token.clone();
+        let handler = ctrlc2::AsyncCtrlC::new(move || {
+            cancel.cancel();
+            true
+        })?;
+        tokio::spawn(async move {
+            let _ = handler.await;
+        })
+    };
+    let result = main_loop_handle.await;
+    shutdown_token.cancel();
+    signal_task.abort();
+    let _ = signal_task.await;
+    let _tasks = result??;
 
     Ok(())
 }
